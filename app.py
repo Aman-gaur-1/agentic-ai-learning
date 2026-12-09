@@ -35,7 +35,7 @@ st.set_page_config(
 JSEARCH_URL = "https://api.openwebninja.com/jsearch/search-v2"
 COUNTRY_CODE = "in"
 LANGUAGE_CODE = "en"
-NVIDIA_MODEL = "meta/llama-3.1-8b-instruct"
+NVIDIA_MODEL = "nvidia/nemotron-3.5-bolt-e4b"
 REQUEST_TIMEOUT = (5, 25)
 CACHE_TTL_SECONDS = 15 * 60
 MAX_API_PAGES = 6
