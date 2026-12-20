@@ -1,12 +1,10 @@
 from __future__ import annotations
 
-import ast
 import html
 import json
 import os
 from datetime import datetime, timezone
-from textwrap import dedent
-from typing import Annotated, Any
+from typing import Any
 from urllib.parse import urlparse
 
 import requests
@@ -15,10 +13,7 @@ from dotenv import load_dotenv
 from langchain.agents import create_agent
 from langchain.tools import tool
 from langchain_core.messages import HumanMessage, ToolMessage
-from langchain_nvidia_ai_endpoints import ChatNVIDIA
-from pydantic import Field
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
+from langchain_groq import ChatGroq
 
 # -----------------------------------------------------------------------------
 # App configuration
@@ -27,17 +22,15 @@ load_dotenv()
 
 st.set_page_config(
     page_title="ConsoleFlare Jobs",
-    page_icon="✨",
+    page_icon="💼",
     layout="wide",
     initial_sidebar_state="expanded",
 )
 
 JSEARCH_URL = "https://api.openwebninja.com/jsearch/search-v2"
 COUNTRY_CODE = "in"
-LANGUAGE_CODE = "en"
-NVIDIA_MODEL = "nvidia/nemotron-3.5-bolt-e4b"
-REQUEST_TIMEOUT = (5, 25)
-CACHE_TTL_SECONDS = 15 * 60
+GROQ_MODEL = "openai/gpt-oss-120b"
+REQUEST_TIMEOUT = 60
 MAX_API_PAGES = 6
 
 DATE_OPTIONS = {
@@ -74,7 +67,7 @@ def read_secret(name: str) -> str | None:
 def configure_credentials() -> None:
     missing: list[str] = []
 
-    for name in ("JSEARCH_API_KEY", "NVIDIA_API_KEY"):
+    for name in ("JSEARCH_API_KEY", "GROQ_API_KEY"):
         value = read_secret(name)
         if value:
             os.environ[name] = value
@@ -84,207 +77,75 @@ def configure_credentials() -> None:
     if missing:
         raise AppConfigurationError(
             "Required API keys are missing. Add JSEARCH_API_KEY and "
-            "NVIDIA_API_KEY to your .env file or Streamlit Secrets."
+            "GROQ_API_KEY to your .env file or Streamlit Secrets."
         )
 
 
-def create_http_session() -> requests.Session:
-    retry = Retry(
-        total=3,
-        connect=3,
-        read=3,
-        status=3,
-        backoff_factor=0.8,
-        status_forcelist=(429, 500, 502, 503, 504),
-        allowed_methods=frozenset({"GET"}),
-        respect_retry_after_header=True,
-        raise_on_status=False,
-    )
-
-    adapter = HTTPAdapter(max_retries=retry)
-    session = requests.Session()
-    session.mount("https://", adapter)
-    session.mount("http://", adapter)
-    return session
-
-
-def raise_friendly_http_error(response: requests.Response) -> None:
-    status = response.status_code
-
-    if status in (401, 403):
-        message = "The job API rejected the configured credentials."
-    elif status == 429:
-        message = "The job API rate limit was reached. Please try again shortly."
-    elif status == 400:
-        message = "The job API could not understand this search. Try simpler filters."
-    elif 500 <= status <= 599:
-        message = "The job provider is temporarily unavailable."
-    else:
-        message = f"The job search request failed with status code {status}."
-
-    raise JobSearchError(message)
-
-
-def extract_raw_jobs(payload: Any) -> list[dict[str, Any]]:
-    """
-    Extract jobs from the different response shapes returned by JSearch.
-
-    Supported examples:
-    - {"data": [...]}
-    - {"data": {"jobs": [...]}}
-    - {"jobs": [...]}
-    - {"results": [...]}
-    """
-    if not isinstance(payload, dict):
-        return []
-
-    candidates: Any = payload.get("data")
-
-    if candidates is None:
-        candidates = payload.get("jobs")
-
-    if candidates is None:
-        candidates = payload.get("results")
-
-    if isinstance(candidates, dict):
-        candidates = (
-            candidates.get("jobs")
-            or candidates.get("data")
-            or candidates.get("results")
-            or []
-        )
-
-    if not isinstance(candidates, list):
-        return []
-
-    return [job for job in candidates if isinstance(job, dict)]
-
-
-def extract_cursor(payload: dict[str, Any]) -> str | None:
-    meta = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
-    parameters = (
-        payload.get("parameters")
-        if isinstance(payload.get("parameters"), dict)
-        else {}
-    )
-
-    values = (
-        payload.get("cursor"),
-        payload.get("next_cursor"),
-        payload.get("next_page_cursor"),
-        meta.get("cursor"),
-        parameters.get("cursor"),
-        parameters.get("next_cursor"),
-    )
-
-    for value in values:
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-
-    return None
-
-
-@st.cache_data(ttl=CACHE_TTL_SECONDS, max_entries=100, show_spinner=False)
-def fetch_jobs_from_api(
-    query: str,
-    country: str,
-    date_posted: str,
-    work_from_home: bool,
-    limit: int,
-) -> dict[str, Any]:
-    """Fetch, retry, paginate and deduplicate jobs from JSearch."""
-    api_key = os.getenv("JSEARCH_API_KEY", "").strip()
+def fetch_jobs_from_api(query, country, date_posted, work_from_home, limit):
+    """Fetch up to the selected limit using JSearch v2 cursor pagination."""
+    api_key = os.getenv("JSEARCH_API_KEY")
     if not api_key:
         raise AppConfigurationError("JSEARCH_API_KEY is not configured.")
 
-    session = create_http_session()
-    jobs: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    cursor: str | None = None
+    jobs = []
+    seen = set()
+    seen_cursors = set()
+    cursor = None
 
-    try:
-        for _ in range(MAX_API_PAGES):
-            params: dict[str, Any] = {
-                "query": query,
-                "country": country,
-                "date_posted": date_posted,
-            }
+    for _ in range(MAX_API_PAGES):
+        params = {
+            "query": query,
+            "country": country,
+            "date_posted": date_posted,
+        }
+        if work_from_home:
+            params["work_from_home"] = "true"
+        if cursor:
+            params["cursor"] = cursor
 
-            if work_from_home:
-                params["work_from_home"] = "true"
-            if cursor:
-                params["cursor"] = cursor
+        try:
+            response = requests.get(
+                JSEARCH_URL,
+                headers={"X-API-Key": api_key},
+                params=params,
+                timeout=REQUEST_TIMEOUT,
+            )
+            response.raise_for_status()
+            payload = response.json()
+        except requests.HTTPError as exc:
+            status = exc.response.status_code
+            raise JobSearchError(f"Job API returned HTTP {status}. Check credentials, quota and provider status.") from None
+        except requests.RequestException:
+            raise JobSearchError("Could not reach the job API or read its response. Please try again.") from None
 
-            try:
-                response = session.get(
-                    JSEARCH_URL,
-                    headers={"X-API-KEY": api_key},
-                    params=params,
-                    timeout=REQUEST_TIMEOUT,
-                )
-            except requests.Timeout as exc:
-                raise JobSearchError(
-                    "The job provider took too long to respond. Please try again."
-                ) from exc
-            except requests.ConnectionError as exc:
-                raise JobSearchError(
-                    "The job provider could not be reached. Check your internet connection."
-                ) from exc
-            except requests.RequestException as exc:
-                raise JobSearchError(
-                    "A network error interrupted the search. Please try again."
-                ) from exc
+        if not isinstance(payload, dict) or payload.get("status") != "OK":
+            raise JobSearchError("The job API reported an unsuccessful response.")
+        data = payload.get("data")
+        if not isinstance(data, dict) or not isinstance(data.get("jobs"), list):
+            raise JobSearchError("Unexpected JSearch response format.")
 
-            if not response.ok:
-                raise_friendly_http_error(response)
-
-            try:
-                payload = response.json()
-            except requests.JSONDecodeError as exc:
-                raise JobSearchError(
-                    "The job provider returned an unreadable response."
-                ) from exc
-
-            if not isinstance(payload, dict):
-                raise JobSearchError("The job provider returned an unexpected response.")
-
-            page_jobs = extract_raw_jobs(payload)
-
-            for job in page_jobs:
-                if not isinstance(job, dict):
-                    continue
-
-                identity = str(
-                    job.get("job_id")
-                    or job.get("job_apply_link")
-                    or f"{job.get('job_title', '')}|{job.get('employer_name', '')}|{job.get('job_city', '')}"
-                )
-
-                if identity in seen:
-                    continue
-
+        for job in data["jobs"]:
+            if not isinstance(job, dict):
+                continue
+            identity = job.get("job_id") or job.get("job_apply_link") or (
+                job.get("job_title"), job.get("employer_name"), job.get("job_location")
+            )
+            if identity not in seen:
                 seen.add(identity)
                 jobs.append(job)
-
-                if len(jobs) >= limit:
-                    break
-
             if len(jobs) >= limit:
                 break
 
-            next_cursor = extract_cursor(payload)
-            if not page_jobs or not next_cursor or next_cursor == cursor:
-                break
+        if len(jobs) >= limit:
+            break
 
-            cursor = next_cursor
-    finally:
-        session.close()
+        # search-v2 returns the next cursor inside data, not at the top level.
+        cursor = data.get("cursor")
+        if not isinstance(cursor, str) or not cursor or cursor in seen_cursors:
+            break
+        seen_cursors.add(cursor)
 
-    return {
-        "status": "OK",
-        "data": jobs[:limit],
-        "result_count": len(jobs[:limit]),
-    }
+    return jobs[:limit]
 
 
 # -----------------------------------------------------------------------------
@@ -318,7 +179,7 @@ def build_location(job: dict[str, Any]) -> str:
     parts = [
         str(job.get(key, "")).strip()
         for key in ("job_city", "job_state", "job_country")
-        if str(job.get(key, "")).strip()
+        if job.get(key) and str(job.get(key)).strip()
     ]
     return ", ".join(dict.fromkeys(parts)) or "Location not specified"
 
@@ -382,7 +243,7 @@ def normalize_job(job: dict[str, Any]) -> dict[str, Any]:
     ).lower()
 
     remote_value = job.get("job_is_remote", job.get("is_remote", False))
-    remote = bool(remote_value) or arrangement in {
+    remote = (remote_value is True or str(remote_value).lower() == "true") or arrangement in {
         "remote",
         "work from home",
         "work_from_home",
@@ -467,181 +328,86 @@ def normalize_job(job: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def compact_payload(payload: dict[str, Any], limit: int) -> dict[str, Any]:
-    raw_jobs = payload.get("data", [])
-    raw_jobs = raw_jobs if isinstance(raw_jobs, list) else []
-
-    jobs = [
-        normalize_job(job) for job in raw_jobs if isinstance(job, dict)
-    ][:limit]
-
-    return {"status": payload.get("status", "OK"), "data": jobs, "result_count": len(jobs)}
-
-
 # -----------------------------------------------------------------------------
 # LangChain tool and agent
 # -----------------------------------------------------------------------------
-@tool
+@tool(return_direct=True)
 def search_jobs(
-    query: Annotated[str, Field(description="Job role and location query.")],
-    country: Annotated[str, Field(description="Two-letter country code.")] = COUNTRY_CODE,
-    date_posted: Annotated[
-        str, Field(description="today, 3days, week, month or all")
-    ] = "today",
-    work_from_home: Annotated[
-        bool, Field(description="Return only remote roles when true.")
-    ] = False,
-    limit: Annotated[int, Field(ge=1, le=30, description="Maximum results.")] = 10,
-) -> dict[str, Any]:
-    """Search current job postings using the selected filters."""
-    payload = fetch_jobs_from_api(
-        query=query,
-        country=country,
-        date_posted=date_posted,
-        work_from_home=work_from_home,
-        limit=limit,
+    query: str,
+    country: str = COUNTRY_CODE,
+    date_posted: str = "week",
+    work_from_home: bool = False,
+    limit: int = 10,
+) -> dict:
+    """Search jobs by role and location, country (in), posting date and remote preference.
+
+    date_posted: today, 3days, week, month or all.
+    limit: maximum number of results, between 1 and 30.
+    """
+    if country != COUNTRY_CODE or date_posted not in DATE_OPTIONS.values():
+        raise JobSearchError("Unsupported country or posting-date filter.")
+    if not query.strip() or len(query) > 170 or not 1 <= limit <= 30:
+        raise JobSearchError("Invalid search query or result limit.")
+
+    raw_jobs = fetch_jobs_from_api(query, country, date_posted, work_from_home, limit)
+    jobs = [normalize_job(job) for job in raw_jobs]
+
+    return {
+        "data": jobs,
+        "result_count": len(jobs),
+        "filters": {
+            "query": query,
+            "country": country,
+            "date_posted": date_posted,
+            "work_from_home": work_from_home,
+            "limit": limit,
+        },
+    }
+
+
+def get_job_agent():
+    llm = ChatGroq(
+        model=GROQ_MODEL,
+        temperature=0,
+        max_tokens=500,
+    )
+    return create_agent(
+        model=llm,
+        tools=[search_jobs],
+        system_prompt=(
+            "You are a job search agent. Call search_jobs once with the exact "
+            "provided filter values. Do not change the filters or invent listings."
+        ),
     )
 
-    compact = compact_payload(payload, limit)
-    compact["filters"] = {
-        "query": query,
-        "country": country,
-        "date_posted": date_posted,
-        "work_from_home": work_from_home,
-        "limit": limit,
-    }
-    return compact
 
-
-def get_job_agent() -> Any:
-    if "job_agent" not in st.session_state:
-        llm = ChatNVIDIA(
-            model=NVIDIA_MODEL,
-            temperature=0,
-            max_completion_tokens=500,
-        )
-
-        st.session_state.job_agent = create_agent(
-            model=llm,
-            tools=[search_jobs],
-            system_prompt=(
-                "You are a job search agent. Call search_jobs exactly once using "
-                "the values provided by the user. Never invent jobs, companies, "
-                "locations, dates or application links."
-            ),
-        )
-
-    return st.session_state.job_agent
-
-
-def decode_payload(content: Any) -> dict[str, Any] | None:
-    if isinstance(content, dict):
-        return content
-
-    if isinstance(content, list):
-        for item in content:
-            candidate = item.get("text") if isinstance(item, dict) else item
-            result = decode_payload(candidate)
-            if result:
-                return result
-        return None
-
-    if not isinstance(content, str) or not content.strip():
-        return None
-
-    for parser in (json.loads, ast.literal_eval):
-        try:
-            value = parser(content)
-            if isinstance(value, dict):
-                return value
-        except (ValueError, SyntaxError, TypeError, json.JSONDecodeError):
-            pass
-
-    return None
-
-
-def extract_tool_payload(agent_result: dict[str, Any]) -> dict[str, Any] | None:
-    messages = agent_result.get("messages", [])
-    if not isinstance(messages, list):
-        return None
-
-    for message in reversed(messages):
-        if not isinstance(message, ToolMessage):
-            continue
-        if getattr(message, "name", None) != "search_jobs":
-            continue
-
-        artifact = decode_payload(getattr(message, "artifact", None))
-        if artifact:
-            return artifact
-
-        content = decode_payload(message.content)
-        if content:
-            return content
-
-    return None
-
-
-def run_agent_search(
-    role: str,
-    location: str,
-    date_posted: str,
-    remote_only: bool,
-    limit: int,
-) -> dict[str, Any]:
-    query = f"{role} in {location}"
-
-    expected_filters = {
-        "query": query,
+def run_agent_search(role, location, date_posted, remote_only, limit):
+    filters = {
+        "query": f"{role} in {location}",
         "country": COUNTRY_CODE,
         "date_posted": date_posted,
         "work_from_home": remote_only,
         "limit": limit,
     }
+    prompt = "Call search_jobs using exactly these arguments: " + json.dumps(filters)
 
-    prompt = dedent(
-        f"""
-        Call search_jobs exactly once with these values:
-        query={query!r}
-        country={COUNTRY_CODE!r}
-        date_posted={date_posted!r}
-        work_from_home={remote_only!r}
-        limit={limit!r}
-        Do not change any value.
-        """
-    ).strip()
+    # The tool's direct return ends the agent loop after successful tool execution.
+    # The cards are rendered from provider data, not LLM-generated job details.
+    result = get_job_agent().invoke(
+        {"messages": [HumanMessage(content=prompt)]},
+        config={"recursion_limit": 8},
+    )
 
-    try:
-        result = get_job_agent().with_retry(
-            stop_after_attempt=2,
-            wait_exponential_jitter=True,
-        ).invoke(
-            {"messages": [HumanMessage(content=prompt)]},
-            config={"recursion_limit": 8},
-        )
-    except (AppConfigurationError, JobSearchError):
-        raise
-    except Exception as exc:
-        raise JobSearchError(
-            "The AI search service could not complete the request. Please try again."
-        ) from exc
+    for message in reversed(result["messages"]):
+        if isinstance(message, ToolMessage) and message.name == "search_jobs":
+            try:
+                payload = json.loads(message.content)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(payload, dict) and payload.get("filters") == filters:
+                return payload
 
-    payload = extract_tool_payload(result)
-    if payload and payload.get("filters") == expected_filters:
-        return payload
-
-    # Reliable deterministic fallback using the same LangChain tool.
-    fallback = search_jobs.invoke(expected_filters)
-
-    if isinstance(fallback, dict):
-        payload = fallback
-    else:
-        payload = decode_payload(fallback)
-
-    if not payload:
-        raise JobSearchError("The job provider returned an unexpected response.")
-
-    return payload
+    raise JobSearchError("The agent did not return results for the selected filters. Please try again.")
 
 
 # -----------------------------------------------------------------------------
@@ -692,444 +458,147 @@ def generate_overview(jobs: list[dict[str, Any]], role: str, location: str) -> s
     )
 
 
-def render_job_card(job: dict[str, Any]) -> None:
-    title = html.escape(str(job.get("title", "Untitled role")))
-    company = html.escape(str(job.get("company", "Company not specified")))
-    location = html.escape(str(job.get("location", "Location not specified")))
-    job_type = html.escape(str(job.get("job_type", "Not specified")))
-    posted = html.escape(str(job.get("posted_time", "Posted time unavailable")))
-    platform = html.escape(str(job.get("platform", "Job listing")))
-    description = html.escape(
-        str(
-            job.get("description")
-            or "Open the listing to view the complete job description."
-        )
-    )
-    salary = html.escape(str(job.get("salary", "")))
-    url = safe_url(str(job.get("apply_link", "")))
-
-    remote_badge = (
-        '<span class="remote-chip">REMOTE</span>'
-        if job.get("remote")
-        else ""
-    )
-
-    salary_chip = (
-        f'<span class="salary-chip">₹ {salary}</span>'
-        if salary
-        else ""
-    )
-
-    action = (
-        f'<a class="apply-btn" href="{url}" target="_blank" '
-        'rel="noopener noreferrer">Apply now ↗</a>'
-        if url
-        else '<span class="apply-disabled">Apply link unavailable</span>'
-    )
-
-    card_html = f"""<article class="job-card">
-<div class="job-card-top">
-<div>
-<div class="job-title">{title}</div>
-<div class="company-name">{company}</div>
-</div>
-<div class="chip-row">
-<span class="type-chip">{job_type}</span>
-{remote_badge}
-{salary_chip}
-</div>
-</div>
-<div class="job-meta">
-<span>⌖ {location}</span>
-<span>◷ {posted}</span>
-<span>◉ Platform: {platform}</span>
-</div>
-<p class="job-description">{description}</p>
-<div class="job-card-footer">
-<span class="platform-label">Listed on {platform}</span>
-{action}
-</div>
-</article>"""
-
-    if hasattr(st, "html"):
-        st.html(card_html)
-    else:
-        st.markdown(card_html, unsafe_allow_html=True)
-
-
 def initialize_state() -> None:
-    defaults = {
-        "jobs": [],
-        "last_search": None,
-        "search_error": None,
-    }
-    for key, value in defaults.items():
+    for key, value in {"jobs": [], "last_search": None, "search_error": None}.items():
         if key not in st.session_state:
             st.session_state[key] = value
 
 
+def render_html(markup: str) -> None:
+    st.markdown(markup, unsafe_allow_html=True)
+
+
 def inject_css() -> None:
-    st.markdown(
-        dedent(
-            """
-            <style>
-            :root {
-                --bg: #07101f;
-                --panel: rgba(16, 25, 46, 0.92);
-                --panel-2: rgba(20, 31, 55, 0.94);
-                --border: rgba(148, 163, 184, 0.20);
-                --text: #f8fafc;
-                --muted: #aab6cb;
-                --purple: #7c3aed;
-                --blue: #1d9bf0;
-                --cyan: #51d7f2;
-            }
-
-            html, body, [class*="css"] {
-                font-family: Inter, ui-sans-serif, system-ui, -apple-system,
-                    BlinkMacSystemFont, "Segoe UI", sans-serif;
-            }
-
-            .stApp {
-                color: var(--text);
-                background:
-                    radial-gradient(circle at 12% 0%, rgba(124, 58, 237, 0.20), transparent 28%),
-                    radial-gradient(circle at 100% 0%, rgba(8, 145, 178, 0.16), transparent 25%),
-                    linear-gradient(180deg, #08111f 0%, #050a13 100%);
-            }
-
-            [data-testid="stHeader"] { background: transparent; }
-            [data-testid="stMainBlockContainer"] {
-                max-width: 1080px;
-                padding-top: 2.2rem;
-                padding-bottom: 4rem;
-            }
-
-            [data-testid="stSidebar"] {
-                background: linear-gradient(180deg, #0b1120, #070b15);
-                border-right: 1px solid rgba(148, 163, 184, 0.14);
-            }
-
-            [data-testid="stSidebar"] [data-testid="stVerticalBlock"] {
-                gap: 0.8rem;
-            }
-
-            .sidebar-brand {
-                margin: 0.6rem 0 0.2rem;
-                font-size: 1.05rem;
-                font-weight: 850;
-            }
-
-            .sidebar-copy {
-                color: var(--muted);
-                font-size: 0.82rem;
-                line-height: 1.55;
-                margin-bottom: 1.4rem;
-            }
-
-            .hero {
-                position: relative;
-                overflow: hidden;
-                padding: 2.25rem 2.2rem;
-                margin-bottom: 1.25rem;
-                border: 1px solid rgba(148, 163, 184, 0.18);
-                border-radius: 26px;
-                background: linear-gradient(135deg, rgba(38, 35, 79, 0.96), rgba(10, 42, 56, 0.92));
-                box-shadow: 0 24px 70px rgba(0, 0, 0, 0.28);
-            }
-
-            .hero::after {
-                content: "";
-                position: absolute;
-                width: 250px;
-                height: 250px;
-                right: -80px;
-                top: -120px;
-                border-radius: 50%;
-                background: rgba(114, 86, 255, 0.26);
-                filter: blur(6px);
-            }
-
-            .eyebrow {
-                display: inline-block;
-                position: relative;
-                z-index: 1;
-                padding: 0.45rem 0.75rem;
-                margin-bottom: 1.05rem;
-                border: 1px solid rgba(167, 139, 250, 0.35);
-                border-radius: 999px;
-                color: #ddd6fe;
-                background: rgba(124, 58, 237, 0.12);
-                font-size: 0.73rem;
-                font-weight: 850;
-                letter-spacing: 0.08em;
-            }
-
-            .hero h1 {
-                position: relative;
-                z-index: 1;
-                max-width: 860px;
-                margin: 0;
-                font-size: clamp(2.35rem, 5vw, 4rem);
-                line-height: 1.04;
-                letter-spacing: -0.055em;
-            }
-
-            .gradient-text {
-                color: transparent;
-                background: linear-gradient(90deg, #c4b5fd, #7dd3fc, #67e8f9);
-                background-clip: text;
-                -webkit-background-clip: text;
-            }
-
-            .hero p {
-                position: relative;
-                z-index: 1;
-                max-width: 760px;
-                margin: 1.25rem 0 0;
-                color: var(--muted);
-                line-height: 1.65;
-                font-size: 1rem;
-            }
-
-            [data-testid="stVerticalBlockBorderWrapper"] {
-                border-color: rgba(148, 163, 184, 0.18) !important;
-                border-radius: 20px !important;
-                background: rgba(8, 14, 28, 0.72) !important;
-                box-shadow: 0 18px 55px rgba(0, 0, 0, 0.18);
-            }
-
-            label, [data-testid="stWidgetLabel"] p {
-                color: #e5e7eb !important;
-                font-size: 0.85rem !important;
-                font-weight: 750 !important;
-            }
-
-            [data-baseweb="input"] > div,
-            [data-baseweb="select"] > div {
-                min-height: 3rem;
-                border-radius: 11px !important;
-                border-color: rgba(148, 163, 184, 0.22) !important;
-                background: rgba(248, 250, 252, 0.96) !important;
-            }
-
-            [data-baseweb="input"] input,
-            [data-baseweb="select"] span {
-                color: #111827 !important;
-            }
-
-            .stButton > button,
-            [data-testid="stFormSubmitButton"] > button {
-                min-height: 3rem;
-                border: 0 !important;
-                border-radius: 11px !important;
-                color: #ffffff !important;
-                font-weight: 800 !important;
-                background: linear-gradient(95deg, #7c3aed, #4f46e5 55%, #0891b2) !important;
-                box-shadow: 0 12px 30px rgba(79, 70, 229, 0.24);
-            }
-
-            .section-heading {
-                margin: 1.65rem 0 0.85rem;
-                font-size: 1rem;
-                font-weight: 850;
-            }
-
-            .overview-box {
-                padding: 1.15rem 1.25rem;
-                border: 1px solid rgba(139, 92, 246, 0.48);
-                border-radius: 16px;
-                color: #dbe4f2;
-                background: linear-gradient(135deg, rgba(36, 43, 78, 0.92), rgba(12, 39, 58, 0.92));
-                line-height: 1.65;
-            }
-
-            .metric-box {
-                position: relative;
-                overflow: hidden;
-                min-height: 115px;
-                padding: 1rem 1.1rem;
-                border: 1px solid var(--border);
-                border-radius: 18px;
-                background: rgba(22, 34, 57, 0.94);
-            }
-
-            .metric-box::after {
-                content: "";
-                position: absolute;
-                width: 80px;
-                height: 80px;
-                right: -25px;
-                top: -25px;
-                border-radius: 50%;
-                background: rgba(14, 165, 233, 0.12);
-            }
-
-            .metric-label {
-                color: #aeb9cc;
-                font-size: 0.75rem;
-                font-weight: 850;
-                letter-spacing: 0.04em;
-            }
-
-            .metric-value {
-                margin-top: 0.55rem;
-                font-size: 1.8rem;
-                font-weight: 900;
-            }
-
-            .job-card {
-                padding: 1.25rem 1.3rem;
-                margin-bottom: 0.85rem;
-                border: 1px solid var(--border);
-                border-radius: 18px;
-                background: linear-gradient(135deg, rgba(18, 28, 49, 0.95), rgba(8, 16, 31, 0.95));
-                box-shadow: 0 14px 36px rgba(0, 0, 0, 0.18);
-            }
-
-            .job-card-top {
-                display: flex;
-                justify-content: space-between;
-                align-items: flex-start;
-                gap: 1rem;
-            }
-
-            .job-title { font-size: 1.12rem; font-weight: 850; }
-            .company-name { margin-top: 0.32rem; color: #c4b5fd; font-weight: 700; }
-            .chip-row { display: flex; gap: 0.4rem; flex-wrap: wrap; justify-content: flex-end; }
-
-            .type-chip, .remote-chip {
-                padding: 0.36rem 0.58rem;
-                border-radius: 999px;
-                font-size: 0.68rem;
-                font-weight: 850;
-                border: 1px solid rgba(167, 139, 250, 0.25);
-                background: rgba(124, 58, 237, 0.12);
-                color: #ddd6fe;
-            }
-
-            .remote-chip {
-                color: #a7f3d0;
-                border-color: rgba(16, 185, 129, 0.25);
-                background: rgba(16, 185, 129, 0.10);
-            }
-
-            .salary-chip {
-                padding: 0.36rem 0.58rem;
-                border-radius: 999px;
-                font-size: 0.68rem;
-                font-weight: 850;
-                color: #fde68a;
-                border: 1px solid rgba(245, 158, 11, 0.28);
-                background: rgba(245, 158, 11, 0.10);
-            }
-
-            .job-meta {
-                display: flex;
-                flex-wrap: wrap;
-                gap: 0.6rem 1.1rem;
-                margin: 0.95rem 0 1rem;
-                color: var(--muted);
-                font-size: 0.84rem;
-            }
-
-            .job-description {
-                margin: 0 0 1rem;
-                color: #bdc8dc;
-                font-size: 0.88rem;
-                line-height: 1.65;
-            }
-
-            .job-card-footer {
-                display: flex;
-                align-items: center;
-                justify-content: space-between;
-                gap: 1rem;
-                padding-top: 0.9rem;
-                border-top: 1px solid rgba(148, 163, 184, 0.12);
-            }
-
-            .platform-label {
-                color: #8794aa;
-                font-size: 0.76rem;
-                font-weight: 650;
-            }
-
-            .apply-btn, .apply-disabled {
-                display: inline-flex;
-                min-height: 2.5rem;
-                align-items: center;
-                justify-content: center;
-                padding: 0 0.9rem;
-                border-radius: 10px;
-                font-size: 0.82rem;
-                font-weight: 850;
-                text-decoration: none !important;
-            }
-
-            .apply-btn { color: white !important; background: linear-gradient(95deg, #7c3aed, #2563eb); }
-            .apply-disabled { color: #7c8799; border: 1px solid rgba(148, 163, 184, 0.15); }
-
-            .empty-state {
-                padding: 2rem 1rem;
-                text-align: center;
-                color: var(--muted);
-                border: 1px dashed rgba(148, 163, 184, 0.22);
-                border-radius: 18px;
-                background: rgba(15, 23, 42, 0.38);
-            }
-
-            .footer {
-                margin-top: 2.5rem;
-                text-align: center;
-                color: #6f7b8f;
-                font-size: 0.76rem;
-            }
-
-            @media (max-width: 768px) {
-                [data-testid="stMainBlockContainer"] { padding: 1rem; }
-                .hero { padding: 1.55rem 1.2rem; }
-                .hero h1 { font-size: 2.35rem; }
-                .job-card-top { flex-direction: column; }
-                .chip-row { justify-content: flex-start; }
-                .job-card-footer { align-items: flex-start; flex-direction: column; }
-                .apply-btn, .apply-disabled { width: 100%; box-sizing: border-box; }
-            }
-            </style>
-            """
-        ),
-        unsafe_allow_html=True,
-    )
+    render_html("""
+<style>
+:root { color-scheme: light; --ink:#202633; --muted:#667085; --line:#e0e3e9; --accent:#df2029; }
+.stApp, [data-testid="stAppViewContainer"], [data-testid="stMain"] { background:#f3f4f7; color:var(--ink); }
+.stApp { font-family: Arial, Helvetica, sans-serif; }
+[data-testid="stHeader"] { background:#fff; border-bottom:1px solid var(--line); }
+[data-testid="stMainBlockContainer"] { max-width:1500px; padding:4.15rem 1.7rem 2rem; }
+[data-testid="stSidebar"] { background:#fff; border-right:1px solid var(--line); }
+[data-testid="stSidebarContent"] { background:#fff; }
+[data-testid="stSidebar"] [data-testid="stMarkdownContainer"] p,
+[data-testid="stSidebar"] label p, [data-testid="stWidgetLabel"] p { color:var(--ink)!important; }
+[data-testid="stSidebar"] [data-testid="stSidebarUserContent"] { padding:1rem 1rem 1.5rem; }
+[data-testid="stSidebar"] [data-testid="stVerticalBlock"] { gap:.65rem; }
+.cf-brand { background:#df2029; color:#fff; padding:1.1rem .9rem; display:flex; align-items:center; gap:.7rem; margin-bottom:.75rem; }
+.cf-logo { width:35px; height:35px; background:#fff; color:#df2029; display:grid; place-items:center; font-size:15px; font-weight:800; border-radius:3px; }
+.cf-brand strong { display:block; font-size:20px; letter-spacing:-.5px; line-height:1.15; }
+.cf-brand small { font-size:11px; color:#fff; opacity:.9; }
+.cf-nav-label { font-size:10px; letter-spacing:1.1px; font-weight:700; color:#697384; margin:.65rem 0 .2rem; text-transform:uppercase; }
+[data-testid="stSidebar"] [role="radiogroup"] label { padding:.55rem .55rem; border-radius:4px; width:100%; }
+[data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) { background:#fce8e9; border-left:3px solid #df2029; }
+.cf-top { display:flex; justify-content:space-between; align-items:center; gap:12px; padding:12px 16px; background:#fff; border:1px solid var(--line); border-radius:4px; margin-bottom:16px; }
+.cf-crumb { color:#697384; font-size:12px; }
+.cf-crumb strong { color:var(--ink); }
+.cf-account { display:flex; align-items:center; gap:8px; color:#394151; font-size:12px; font-weight:600; }
+.cf-avatar { width:30px; height:30px; border-radius:50%; display:grid; place-items:center; background:#eceef2; color:#414a59; font-size:11px; font-weight:bold; }
+.cf-title { margin:0 0 3px; font-size:27px; line-height:1.2; font-weight:750; letter-spacing:-.5px; color:#202633; }
+.cf-subtitle { color:var(--muted); margin:0 0 15px; font-size:14px; }
+[data-testid="stVerticalBlockBorderWrapper"] { border-color:var(--line)!important; border-radius:5px!important; background:#fff!important; }
+[data-baseweb="input"] > div, [data-baseweb="select"] > div { background:#fff!important; border-color:#d5d9e1!important; border-radius:4px!important; }
+[data-baseweb="input"] input, [data-baseweb="select"] span { color:#202633!important; }
+[data-testid="stFormSubmitButton"] button, .stButton button { min-height:2.55rem; border-radius:4px!important; font-weight:600; }
+[data-testid="stFormSubmitButton"] button[kind="primary"], button[data-testid="stBaseButton-primary"] { background:#df2029!important; color:white!important; border:1px solid #df2029!important; }
+[data-testid="stSidebar"] button { background:#fff; color:#394151; border:1px solid #d5d9e1; }
+.cf-panel { border:1px solid var(--line); background:#fff; border-radius:4px; padding:15px 17px; min-height:100%; }
+.cf-panel-title { color:var(--ink); font-size:15px; font-weight:700; margin:0 0 10px; }
+.cf-metric { min-height:109px; padding:13px 15px; color:#fff; border-radius:4px; position:relative; }
+.cf-metric-value { font-size:29px; line-height:1.25; font-weight:700; margin-top:6px; }
+.cf-metric-label { font-size:13px; font-weight:500; margin-top:3px; }
+.cf-metric-icon { display:inline-grid; place-items:center; height:26px; width:26px; font-size:15px; border:1px solid #ffffff90; border-radius:4px; }
+.cf-metric-indigo { background:#454e95; } .cf-metric-purple { background:#802299; }
+.cf-metric-red { background:#e5252a; } .cf-metric-gold { background:#e7b114; color:#202633; }
+.cf-metric-gold .cf-metric-icon { border-color:#20263355; }
+.cf-caption { font-size:11px; color:var(--muted); margin-top:8px; }
+.cf-bars { display:grid; gap:10px; margin-top:8px; }
+.cf-bar-label { display:flex; justify-content:space-between; font-size:12px; color:#4b5563; margin-bottom:4px; gap:8px; }
+.cf-track { height:10px; background:#eef0f3; border-radius:2px; overflow:hidden; }
+.cf-fill { height:100%; border-radius:2px; }
+.cf-summary { background:#fff; color:#4b5563; border:1px solid var(--line); border-left:3px solid #df2029; padding:11px 14px; border-radius:3px; font-size:13px; line-height:1.55; }
+.cf-list-header { display:flex; justify-content:space-between; align-items:center; margin:12px 0 0; }
+.cf-list-header strong { font-size:18px; color:var(--ink); } .cf-list-header span { font-size:12px; color:var(--muted); }
+.job-card { background:#fff; border:1px solid var(--line); border-radius:4px; padding:15px 17px; margin:0; }
+.job-card-top { display:flex; justify-content:space-between; align-items:flex-start; gap:12px; }
+.cf-job-ident { display:flex; align-items:flex-start; gap:12px; min-width:0; }
+.cf-company-logo { width:42px; height:42px; flex:0 0 42px; display:grid; place-items:center; background:#f1f2f5; border:1px solid #e4e7ec; border-radius:5px; color:#4e5668; font-weight:700; font-size:15px; }
+.job-title { color:#202633; font-size:17px; font-weight:700; overflow-wrap:anywhere; }
+.company-name { color:#586274; margin-top:2px; font-size:13px; }
+.chip-row { display:flex; flex-wrap:wrap; justify-content:flex-end; gap:5px; }
+.type-chip,.remote-chip,.salary-chip { font-size:11px; font-weight:600; border-radius:3px; padding:4px 7px; color:#475467; background:#f3f4f7; border:1px solid #e4e7ec; }
+.remote-chip { background:#e6f5ea; color:#236638; border-color:#d0ead6; }
+.salary-chip { background:#fff7e4; color:#815b10; border-color:#f3e3b3; }
+.job-meta { display:flex; flex-wrap:wrap; gap:6px 18px; margin:11px 0 7px; color:#667085; font-size:12px; }
+.job-description { font-size:13px; line-height:1.55; margin:8px 0 12px; color:#4b5563; overflow-wrap:anywhere; }
+.job-card-footer { display:flex; justify-content:space-between; align-items:center; gap:10px; border-top:1px solid #eef0f3; padding-top:10px; }
+.platform-label { color:var(--muted); font-size:11px; }
+.apply-btn,.apply-disabled { display:inline-block; font-size:12px; font-weight:600; border-radius:4px; padding:8px 13px; text-decoration:none!important; }
+.apply-btn { background:#df2029; color:#fff!important; } .apply-btn:hover { background:#ba1921; }
+.apply-disabled { color:#747d89; background:#f3f4f7; }
+.empty-state { padding:30px 16px; text-align:center; color:#667085; border:1px dashed #c9ced8; background:#fff; border-radius:4px; font-size:13px; }
+.empty-state strong { color:#303746; font-size:15px; }
+.footer { color:#667085; border-top:1px solid var(--line); padding-top:13px; margin-top:18px; font-size:11px; }
+@media(max-width:768px) { [data-testid="stMainBlockContainer"] { padding:4rem .8rem 1rem; } .cf-title { font-size:23px; } .cf-top,.job-card-top { flex-wrap:wrap; } .chip-row { justify-content:flex-start; } .job-card-footer { flex-wrap:wrap; } }
+</style>
+""")
 
 
-# -----------------------------------------------------------------------------
-# Main application
-# -----------------------------------------------------------------------------
+def render_metric(label: str, value: str, tone: str, icon: str) -> None:
+    render_html(f'<div class="cf-metric cf-metric-{tone}"><span class="cf-metric-icon">{icon}</span><div class="cf-metric-value">{value}</div><div class="cf-metric-label">{label}</div></div>')
+
+
+def render_breakdown(jobs: list[dict], searched: bool) -> None:
+    counts = {}
+    for job in jobs:
+        kind = str(job.get("job_type") or "Not specified")
+        counts[kind] = counts.get(kind, 0) + 1
+    colors = ["#e5252a", "#2874c5", "#258345", "#e7b114", "#802299"]
+    bars = []
+    for index, (kind, count) in enumerate(sorted(counts.items(), key=lambda item: -item[1])[:5]):
+        width = round(count / len(jobs) * 100)
+        bars.append(f'<div><div class="cf-bar-label"><span>{html.escape(kind)}</span><strong>{count}</strong></div><div class="cf-track"><div class="cf-fill" style="width:{width}%;background:{colors[index]}"></div></div></div>')
+    content = "".join(bars) if bars else '<div class="cf-caption">' + ("No listings in this search." if searched else "Run a search to see the job-type breakdown.") + '</div>'
+    render_html('<div class="cf-panel"><div class="cf-panel-title">Employment breakdown</div><div class="cf-bars">'+ content +'</div><div class="cf-caption">Based on returned listings, not the overall job market.</div></div>')
+
+
+def render_job_card(job: dict[str, Any]) -> None:
+    def text(key, default):
+        return html.escape(str(job.get(key) or default))
+
+    title = text("title", "Untitled role")
+    company = text("company", "Company not specified")
+    initials = html.escape("".join(part[0].upper() for part in str(job.get("company") or "Job listing").split()[:2]))
+    location = text("location", "Location not specified")
+    job_type = text("job_type", "Not specified")
+    posted = text("posted_time", "Posted time unavailable")
+    platform = text("platform", "Job listing")
+    description = text("description", "Open the listing to view the complete job description.")
+    salary = text("salary", "")
+    url = safe_url(str(job.get("apply_link") or ""))
+    remote_badge = '<span class="remote-chip">Remote</span>' if job.get("remote") else ''
+    salary_chip = f'<span class="salary-chip">{salary}</span>' if salary else ''
+    action = (f'<a class="apply-btn" href="{url}" target="_blank" rel="noopener noreferrer">Apply now ↗</a>' if url else '<span class="apply-disabled">Link unavailable</span>')
+    render_html(f'''<article class="job-card"><div class="job-card-top"><div class="cf-job-ident"><span class="cf-company-logo">{initials}</span><div><div class="job-title">{title}</div><div class="company-name">{company}</div></div></div><div class="chip-row"><span class="type-chip">{job_type}</span>{remote_badge}{salary_chip}</div></div><div class="job-meta"><span>Location: {location}</span><span>Posted: {posted}</span><span>Source: {platform}</span></div><p class="job-description">{description}</p><div class="job-card-footer"><span class="platform-label">Listed on {platform}</span>{action}</div></article>''')
+
+
 def main() -> None:
     initialize_state()
     inject_css()
 
     with st.sidebar:
-        st.markdown(
-            dedent(
-                """
-                <div class="sidebar-brand">✨ AI-Powered Job Discovery</div>
-                <div class="sidebar-copy">
-                    Premium job search powered by live listings and a LangChain agent.
-                </div>
-                """
-            ),
-            unsafe_allow_html=True,
-        )
-
-        st.markdown("### Search settings")
+        render_html('<div class="cf-brand"><span class="cf-logo">CF</span><div><strong>ConsoleFlare</strong><small>Jobs workspace</small></div></div>')
+        render_html('<div class="cf-nav-label">Workspace</div>')
+        page = st.radio("Navigation", ["Dashboard", "Job listings"], label_visibility="collapsed")
+        st.divider()
+        render_html('<div class="cf-nav-label">Search filters</div>')
         location = st.text_input("Preferred location", value="India", max_chars=80)
-        date_label = st.selectbox("Posted", options=list(DATE_OPTIONS), index=0)
+        date_label = st.selectbox("Posted", list(DATE_OPTIONS), index=2)
         remote_only = st.checkbox("Remote jobs only", value=False)
-        limit = st.slider("Results", min_value=5, max_value=30, value=10, step=1)
-
+        limit = st.slider("Results", min_value=5, max_value=30, value=10)
         st.divider()
         clear_clicked = st.button("Clear results", use_container_width=True)
+        st.caption("Source: OpenWeb Ninja JSearch · India")
 
     if clear_clicked:
         st.session_state.jobs = []
@@ -1137,161 +606,78 @@ def main() -> None:
         st.session_state.search_error = None
         st.rerun()
 
-    st.markdown(
-        dedent(
-            """
-            <section class="hero">
-                <div class="eyebrow">✦ CONSOLEFLARE</div>
-                <h1>
-                    Find work that feels made<br>
-                    <span class="gradient-text">for you.</span>
-                </h1>
-                <p>
-                    Search fresh roles across India with intelligent matching and a
-                    resilient live-jobs API — presented in a clean, application-ready workspace.
-                </p>
-            </section>
-            """
-        ),
-        unsafe_allow_html=True,
-    )
+    render_html(f'<div class="cf-top"><div class="cf-crumb">Workspace &nbsp; / &nbsp; <strong>{page}</strong></div><div class="cf-account"><span class="cf-avatar">CF</span> Job discovery</div></div>')
+    title = "Job Discovery Dashboard" if page == "Dashboard" else "Job listings"
+    render_html(f'<div class="cf-title">{title}</div><p class="cf-subtitle">Search recent openings, review matching roles and visit the original job listing.</p>')
 
     with st.container(border=True):
         with st.form("job_search_form", clear_on_submit=False):
-            search_col, button_col = st.columns([4.3, 1.3], vertical_alignment="bottom")
-
+            search_col, button_col = st.columns([4, 1.15], vertical_alignment="bottom")
             with search_col:
-                role = st.text_input(
-                    "Role, skills, or keywords",
-                    value="Data Analyst",
-                    placeholder="e.g. Python Developer, Data Analyst, GenAI Engineer",
-                    max_chars=80,
-                )
-
+                role = st.text_input("Role, skills or keywords", value="Data Analyst", placeholder="e.g. Python Developer", max_chars=80)
             with button_col:
-                submitted = st.form_submit_button(
-                    "Search jobs ✦",
-                    use_container_width=True,
-                    type="primary",
-                )
+                submitted = st.form_submit_button("Search jobs", use_container_width=True, type="primary")
 
     if submitted:
+        st.session_state.jobs = []
+        st.session_state.last_search = None
+        st.session_state.search_error = None
         errors = validate(role, location, limit)
-
         if errors:
             st.session_state.search_error = " ".join(errors)
         else:
             try:
                 configure_credentials()
-
                 with st.spinner("Searching live job openings..."):
-                    payload = run_agent_search(
-                        role=role.strip(),
-                        location=location.strip(),
-                        date_posted=DATE_OPTIONS[date_label],
-                        remote_only=remote_only,
-                        limit=limit,
-                    )
-
-                jobs = payload.get("data", [])
-                st.session_state.jobs = [
-                    job for job in jobs if isinstance(job, dict)
-                ][:limit]
-                st.session_state.last_search = {
-                    "role": role.strip(),
-                    "location": location.strip(),
-                    "date": date_label,
-                    "remote": remote_only,
-                }
-                st.session_state.search_error = None
-
+                    payload = run_agent_search(role.strip(), location.strip(), DATE_OPTIONS[date_label], remote_only, limit)
+                st.session_state.jobs = [job for job in payload.get("data", []) if isinstance(job, dict)][:limit]
+                st.session_state.last_search = {"role": role.strip(), "location": location.strip(), "date": date_label, "remote": remote_only}
             except (AppConfigurationError, JobSearchError) as exc:
                 st.session_state.search_error = str(exc)
-            except Exception:
-                st.session_state.search_error = (
-                    "Something unexpected interrupted the search. Please try again."
-                )
+            except Exception as exc:
+                st.session_state.search_error = f"Search failed: {type(exc).__name__}. Check the AI provider and API keys."
 
     if st.session_state.search_error:
         st.error(st.session_state.search_error)
 
-    jobs: list[dict[str, Any]] = st.session_state.jobs
+    jobs = st.session_state.jobs
     search = st.session_state.last_search
+    if page == "Dashboard":
+        metric_col, chart_col = st.columns([1.05, 1], gap="medium")
+        with metric_col:
+            a, b = st.columns(2)
+            c, d = st.columns(2)
+            def value(n):
+                return str(n) if search else "—"
+            companies = {job.get("company") for job in jobs if job.get("company") and job.get("company") != "Company not specified"}
+            locations = {job.get("location") for job in jobs if job.get("location") and job.get("location") != "Location not specified"}
+            with a: render_metric("Matching roles", value(len(jobs)), "indigo", "▤")
+            with b: render_metric("Companies", value(len(companies)), "purple", "▦")
+            with c: render_metric("Remote roles", value(sum(1 for job in jobs if job.get("remote"))), "red", "⌂")
+            with d: render_metric("Locations", value(len(locations)), "gold", "◎")
+        with chart_col:
+            render_breakdown(jobs, bool(search))
 
     if search:
-        st.markdown('<div class="section-heading">AI overview</div>', unsafe_allow_html=True)
         overview = generate_overview(jobs, search["role"], search["location"])
-        st.markdown(
-            f'<div class="overview-box">{html.escape(overview)}</div>',
-            unsafe_allow_html=True,
-        )
+        scope = f'{search["date"]} · {"Remote only" if search["remote"] else "All work modes"}'
+        render_html(f'<div class="cf-summary"><strong>{html.escape(scope)}</strong><br>{html.escape(overview)}</div>')
 
-        matching_roles = len(jobs)
-        companies = len({job.get("company") for job in jobs if job.get("company")})
-        remote_roles = sum(1 for job in jobs if job.get("remote"))
-
-        metric_cols = st.columns(3)
-        metrics = (
-            ("MATCHING ROLES", matching_roles),
-            ("COMPANIES", companies),
-            ("REMOTE ROLES", remote_roles),
-        )
-
-        for column, (label, value) in zip(metric_cols, metrics):
-            with column:
-                st.markdown(
-                    dedent(
-                        f"""
-                        <div class="metric-box">
-                            <div class="metric-label">{label}</div>
-                            <div class="metric-value">{value}</div>
-                        </div>
-                        """
-                    ),
-                    unsafe_allow_html=True,
-                )
-
-        st.markdown('<div class="section-heading">Latest opportunities</div>', unsafe_allow_html=True)
-
-        if jobs:
-            for job in jobs:
-                render_job_card(job)
-        else:
-            st.markdown(
-                dedent(
-                    """
-                    <div class="empty-state">
-                        <strong>No matching jobs were returned.</strong><br>
-                        Try a broader location, wider date range, or disable remote-only filtering.
-                    </div>
-                    """
-                ),
-                unsafe_allow_html=True,
-            )
+    count_text = f"{len(jobs)} returned" if search else "Awaiting search"
+    render_html(f'<div class="cf-list-header"><strong>Latest opportunities</strong><span>{count_text}</span></div>')
+    if jobs:
+        # Two-column grid on desktop, native Streamlit columns adapt on mobile.
+        for index in range(0, len(jobs), 2):
+            columns = st.columns(2)
+            for column, job in zip(columns, jobs[index:index+2]):
+                with column:
+                    render_job_card(job)
+    elif search:
+        render_html('<div class="empty-state"><strong>No matching jobs were returned.</strong><br>Try a broader location, a wider date range, or disable remote-only filtering.</div>')
     else:
-        st.markdown(
-            dedent(
-                """
-                <div class="empty-state">
-                    <strong>Your job matches will appear here.</strong><br>
-                    Enter a role, choose filters from the sidebar, and start searching.
-                </div>
-                """
-            ),
-            unsafe_allow_html=True,
-        )
-
-    st.markdown(
-        '<div class="footer">Live listings may change or expire on the publisher website.</div>',
-        unsafe_allow_html=True,
-    )
+        render_html('<div class="empty-state"><strong>Your job matches will appear here.</strong><br>Enter a role, adjust the filters and select Search jobs.</div>')
+    render_html('<div class="footer">ConsoleFlare Jobs · Live listings may change or expire on the publisher website.</div>')
 
 
 if __name__ == "__main__":
     main()
-
-
-
-
-
-
