@@ -3,7 +3,7 @@ from __future__ import annotations
 import agent
 import pytest
 import shopping_agent
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, ToolMessage
 from raw_react_agent import apply_discount as react_apply_discount
 from raw_react_agent import get_product_price as react_get_product_price
 from raw_react_agent import parse_action
@@ -89,6 +89,7 @@ def test_native_tool_loop_executes_every_tool_call(monkeypatch) -> None:
     class FakeModel:
         def __init__(self) -> None:
             self.turn = 0
+            self.tool_results: list[str] = []
 
         def bind_tools(self, tools):
             return self
@@ -113,6 +114,9 @@ def test_native_tool_loop_executes_every_tool_call(monkeypatch) -> None:
                         },
                     ],
                 )
+            self.tool_results = [
+                message.content for message in messages if isinstance(message, ToolMessage)
+            ]
             return AIMessage(content="The tools were both called.")
 
     fake_model = FakeModel()
@@ -122,6 +126,55 @@ def test_native_tool_loop_executes_every_tool_call(monkeypatch) -> None:
 
     assert answer == "The tools were both called."
     assert fake_model.turn == 2
+    assert fake_model.tool_results == [
+        "1299.99",
+        str(calculate_discounted_price(1299.99, "gold")),
+    ]
+
+
+def test_native_tool_loop_rejects_discount_before_verified_price(monkeypatch) -> None:
+    class FakeModel:
+        def __init__(self) -> None:
+            self.turn = 0
+            self.tool_results: list[str] = []
+
+        def bind_tools(self, tools):
+            return self
+
+        def invoke(self, messages):
+            self.turn += 1
+            if self.turn == 1:
+                return AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "apply_discount",
+                            "args": {"price": 1, "discount_tier": "gold"},
+                            "id": "call-invalid-discount",
+                            "type": "tool_call",
+                        },
+                        {
+                            "name": "get_product_price",
+                            "args": {"product": "laptop"},
+                            "id": "call-price",
+                            "type": "tool_call",
+                        },
+                    ],
+                )
+            self.tool_results = [
+                message.content for message in messages if isinstance(message, ToolMessage)
+            ]
+            return AIMessage(content="I need to apply the discount to the returned price.")
+
+    fake_model = FakeModel()
+    monkeypatch.setattr(shopping_agent, "init_chat_model", lambda *args, **kwargs: fake_model)
+
+    answer = shopping_agent.run_agent("Apply a gold discount to the laptop price.")
+
+    assert answer == "I need to apply the discount to the returned price."
+    assert fake_model.tool_results[0].startswith("Tool error:")
+    assert "exact returned price" in fake_model.tool_results[0]
+    assert fake_model.tool_results[1] == "1299.99"
 
 
 def test_raw_react_action_parser_uses_json_arguments() -> None:

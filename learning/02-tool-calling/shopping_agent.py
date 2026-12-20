@@ -91,6 +91,7 @@ def run_agent(question: str) -> str | None:
         ),
         HumanMessage(content=question),
     ]
+    verified_prices: set[float] = set()
 
     for iteration in range(1, MAX_ITERATIONS + 1):
         print(f"\n--- Iteration {iteration} ---")
@@ -109,7 +110,20 @@ def run_agent(question: str) -> str | None:
             try:
                 if tool_to_use is None:
                     raise ValueError(f"Unknown tool: {tool_name}")
+                if tool_name == "apply_discount":
+                    try:
+                        requested_price = float(tool_args.get("price"))
+                    except (TypeError, ValueError) as exc:
+                        raise ValueError(
+                            "Call get_product_price first and pass its exact returned price."
+                        ) from exc
+                    if requested_price not in verified_prices:
+                        raise ValueError(
+                            "Call get_product_price first and pass its exact returned price."
+                        )
                 observation = tool_to_use.invoke(tool_args)
+                if tool_name == "get_product_price":
+                    verified_prices.add(float(observation))
             except Exception as exc:
                 observation = f"Tool error: {exc}"
             print(f"[Tool result] {observation}")
