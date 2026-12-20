@@ -1,14 +1,19 @@
+from pathlib import Path
+
 from dotenv import load_dotenv
 from langchain_core.prompts import PromptTemplate
 from langchain_nvidia_ai_endpoints import ChatNVIDIA
 
-load_dotenv()
+REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
+load_dotenv(REPOSITORY_ROOT / ".env")
+
 
 def main():
-    print('Hi From Agentic AI Learning')
-    print('Processing....')
+    print("Hi From Agentic AI Learning")
+    print("Processing....")
 
-    information = """INCOME TAX DEPARTMENT 
+    # Synthetic training text; it is not a real tax notice or taxpayer record.
+    information = """SYNTHETIC SAMPLE — NOT A REAL TAX NOTICE
     Government of India 
     F.No.: ITO/Ward-4(2)/2023-24/Notice/1892 
     PAN: ABCDE1234F 
@@ -50,7 +55,7 @@ def main():
      Rs. 3,172/- 
     ───────────────────────────────────────────────── 
     Total Outstanding Tax Demand:         
-     Rs. 95,750/- 
+     Rs. 78,750/-
     ───────────────────────────────────────────────── 
     RESPONSE REQUIRED: 
     You are hereby required to respond to this notice within 30 days  
@@ -73,8 +78,6 @@ def main():
     Contact: ito.ward4.delhi@incometax.gov.in 
     Helpline: 1800-103-0025 """
 
-
-
     summary_template = """
     You are an expert document analyst. Carefully read the following text:
     
@@ -89,31 +92,21 @@ def main():
     5. Risk/Consequences: What happens if action is not taken (if mentioned)
     """
 
-
-
     summary_prompt_template = PromptTemplate(
-        input_variables= ["information"],
-        template= summary_template
+        input_variables=["information"], template=summary_template
     )
 
-
-    llm = ChatNVIDIA(temperature= 0, model= "meta/llama-3.1-8b-instruct")
+    llm = ChatNVIDIA(temperature=0, model="meta/llama-3.1-8b-instruct")
 
     chain = summary_prompt_template | llm
 
-
     response = chain.invoke(input={"information": information})
-
 
     print(response.content)
 
 
-
-main()
-
-
-
-
+if __name__ == "__main__":
+    main()
 
 
 # https://www.linkedin.com/jobs/search/?currentJobId=4439793318&f_TPR=r86400&keywords=market%20data%20analyst&location=bengaluru&origin=JOB_SEARCH_PAGE_JOB_FILTER&spellCorrectionEnabled=true

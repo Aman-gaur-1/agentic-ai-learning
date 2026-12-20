@@ -4,6 +4,7 @@ import html
 import json
 import os
 from functools import lru_cache
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
@@ -16,7 +17,8 @@ from langchain_nvidia_ai_endpoints import ChatNVIDIA
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-load_dotenv()
+REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
+load_dotenv(REPOSITORY_ROOT / ".env")
 
 st.set_page_config(
     page_title="Job Search AI",
@@ -670,6 +672,15 @@ def compact_text(value: Any, limit: int = 360) -> str:
     return text[: limit - 1].rstrip() + "…"
 
 
+def parse_bool(value: Any) -> bool:
+    """Parse provider booleans without treating the string 'false' as true."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in {"true", "1", "yes"}
+    return value == 1
+
+
 def normalize_job(raw: dict[str, Any]) -> dict[str, Any]:
     city = raw.get("job_city")
     state = raw.get("job_state")
@@ -713,22 +724,32 @@ def normalize_job(raw: dict[str, Any]) -> dict[str, Any]:
     salary_period = raw.get("job_salary_period")
     salary = ""
     if salary_min is not None or salary_max is not None:
-        low = f"{salary_min:,.0f}" if isinstance(salary_min, (int, float)) else str(salary_min or "")
-        high = f"{salary_max:,.0f}" if isinstance(salary_max, (int, float)) else str(salary_max or "")
+        low = (
+            f"{salary_min:,.0f}" if isinstance(salary_min, (int, float)) else str(salary_min or "")
+        )
+        high = (
+            f"{salary_max:,.0f}" if isinstance(salary_max, (int, float)) else str(salary_max or "")
+        )
         salary = " – ".join(part for part in (low, high) if part)
         if salary_period:
             salary = f"{salary} / {salary_period}"
 
     return {
         "title": str(first_non_empty(raw, "job_title", "title", default="Untitled role")),
-        "company": str(first_non_empty(raw, "employer_name", "company_name", "company", default="Company not listed")),
+        "company": str(
+            first_non_empty(
+                raw, "employer_name", "company_name", "company", default="Company not listed"
+            )
+        ),
         "location": location,
         "job_type": str(employment_type),
         "posted": str(posted),
         "apply_link": safe_url(apply_link),
         "description": compact_text(first_non_empty(raw, "job_description", "description"), 430),
-        "publisher": str(first_non_empty(raw, "job_publisher", "publisher", "source", default="Job listing")),
-        "remote": bool(first_non_empty(raw, "job_is_remote", "is_remote", default=False)),
+        "publisher": str(
+            first_non_empty(raw, "job_publisher", "publisher", "source", default="Job listing")
+        ),
+        "remote": parse_bool(first_non_empty(raw, "job_is_remote", "is_remote", default=False)),
         "salary": salary,
     }
 
@@ -744,7 +765,9 @@ def extract_raw_jobs(payload: Any) -> list[dict[str, Any]]:
         candidates = payload.get("results")
 
     if isinstance(candidates, dict):
-        candidates = candidates.get("jobs") or candidates.get("data") or candidates.get("results") or []
+        candidates = (
+            candidates.get("jobs") or candidates.get("data") or candidates.get("results") or []
+        )
 
     if not isinstance(candidates, list):
         return []
@@ -973,7 +996,9 @@ def render_job_card(job: dict[str, Any]) -> str:
     job_type = html.escape(str(job.get("job_type") or "Not specified"))
     posted = html.escape(str(job.get("posted") or "Recently"))
     publisher = html.escape(str(job.get("publisher") or "Job listing"))
-    description = html.escape(str(job.get("description") or "Open the job listing to view the full description."))
+    description = html.escape(
+        str(job.get("description") or "Open the job listing to view the full description.")
+    )
     salary = html.escape(str(job.get("salary") or ""))
     remote = bool(job.get("remote"))
     apply_link = safe_url(job.get("apply_link"))
@@ -1006,7 +1031,7 @@ def render_job_card(job: dict[str, Any]) -> str:
                 <div class="company-name">{company}</div>
             </div>
         </div>
-        <div class="chips">{''.join(chips)}</div>
+        <div class="chips">{"".join(chips)}</div>
         <p class="job-description">{description}</p>
         <div class="job-footer">
             <span class="source">Source: {publisher}</span>
@@ -1050,7 +1075,9 @@ def render_results(jobs: list[dict[str, Any]], overview: str, mode: str) -> None
     st.markdown('<div class="section-title">Open positions</div>', unsafe_allow_html=True)
 
     if not jobs:
-        st.info("No jobs matched these filters. Try a broader location or a wider posted-date range.")
+        st.info(
+            "No jobs matched these filters. Try a broader location or a wider posted-date range."
+        )
         return
 
     columns = st.columns(2)
@@ -1077,7 +1104,8 @@ def main() -> None:
     )
 
     with st.sidebar:
-        st.markdown(            """
+        st.markdown(
+            """
             <div class="sidebar-brand">
                 <strong>✨ AI - Powered Job Discovery </strong>
                 <span>Premium job search powered by live listings by AI agent.</span>
@@ -1085,8 +1113,12 @@ def main() -> None:
             """,
             unsafe_allow_html=True,
         )
-        st.markdown('<div class="sidebar-section-title">Search settings</div>', unsafe_allow_html=True)
-        location = st.text_input("Preferred location", value="India", placeholder="Bengaluru, Pune, Remote…")
+        st.markdown(
+            '<div class="sidebar-section-title">Search settings</div>', unsafe_allow_html=True
+        )
+        location = st.text_input(
+            "Preferred location", value="India", placeholder="Bengaluru, Pune, Remote…"
+        )
         date_label = st.selectbox("Posted", list(DATE_OPTIONS.keys()), index=0)
         remote_only = st.checkbox("Remote jobs only", value=False)
         max_results = st.slider("Results", min_value=4, max_value=20, value=12, step=2)
@@ -1130,7 +1162,8 @@ def main() -> None:
                         date_posted=DATE_OPTIONS[date_label],
                         remote_only=remote_only,
                         max_results=max_results,
-                        model_name=get_secret("NVIDIA_MODEL", DEFAULT_MODEL).strip() or DEFAULT_MODEL,
+                        model_name=get_secret("NVIDIA_MODEL", DEFAULT_MODEL).strip()
+                        or DEFAULT_MODEL,
                     )
                 st.session_state["last_result"] = {
                     "jobs": jobs,

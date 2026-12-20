@@ -1,45 +1,36 @@
-import os
-from dotenv import load_dotenv
+from __future__ import annotations
 
+import os
+from pathlib import Path
+
+from dotenv import load_dotenv
 from langchain_nvidia_ai_endpoints import NVIDIAEmbeddings
 from pinecone import Pinecone
 
-load_dotenv()
-
-required_variables = [
-    "NVIDIA_API_KEY",
-    "PINECONE_API_KEY",
-    "PINECONE_INDEX_NAME"
-
-]
-
-missing_variables = [
-    name for name in required_variables
-    if not os.getenv(name)
-]
-
-if missing_variables:
-    raise RuntimeError(f"Missing environment variables: {'.'.join(missing_variables)}")
+REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
+load_dotenv(REPOSITORY_ROOT / ".env")
 
 
+def main() -> None:
+    required = ("NVIDIA_API_KEY", "PINECONE_API_KEY", "PINECONE_INDEX_NAME")
+    missing = [name for name in required if not os.getenv(name)]
+    if missing:
+        raise RuntimeError("Missing environment variables: " + ", ".join(missing))
 
-embeddings = NVIDIAEmbeddings(model="nvidia/nemotron-3-embed-1b")
+    embeddings = NVIDIAEmbeddings(model="nvidia/nemotron-3-embed-1b")
+    vector_dimension = len(embeddings.embed_query("RAG project setup verification"))
+    client = Pinecone(api_key=os.environ["PINECONE_API_KEY"])
+    index = client.describe_index(name=os.environ["PINECONE_INDEX_NAME"])
+    index_dimension = index.dimension
 
-test_vector = embeddings.embed_query("RAG Project Setup verification")
-
-print("Embedding Dimensions:", len(test_vector))
-
-# Pinecone Compatibility
-
-pinecone_client = Pinecone(api_key = os.environ["PINECONE_API_KEY"])
-
-index_name = os.environ["PINECONE_INDEX_NAME"]
-index_info = pinecone_client.describe_index(name= index_name)
-
-embedding_dimension = len(test_vector)
-index_dimension = index_info.dimension
-
-print("Embedding Dimension: ", embedding_dimension)
-print("Pinecone dimension:", index_dimension)
+    print(f"Embedding dimension: {vector_dimension}")
+    print(f"Pinecone index dimension: {index_dimension}")
+    if vector_dimension != index_dimension:
+        raise RuntimeError(
+            "The Pinecone index dimension does not match the embedding model. "
+            "Use a compatible existing index; this script does not create or modify one."
+        )
 
 
+if __name__ == "__main__":
+    main()

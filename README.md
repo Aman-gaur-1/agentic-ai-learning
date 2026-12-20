@@ -44,6 +44,8 @@ cp .env.example .env
 
 On PowerShell, use `Copy-Item .env.example .env`. Add only the keys needed for the project you plan to run. The `.env` file is ignored by Git.
 
+For PyCharm, open the repository and select the `uv`-created interpreter at `.venv/Scripts/python.exe` on Windows or `.venv/bin/python` on macOS/Linux. In GitHub Codespaces, the devcontainer installs the locked environment and opens the primary Streamlit app on port 8501.
+
 ## Run examples
 
 ```bash

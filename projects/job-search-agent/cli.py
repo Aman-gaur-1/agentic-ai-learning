@@ -1,93 +1,55 @@
-import os
-import requests
+from __future__ import annotations
 
+import argparse
+from pathlib import Path
+
+from agent import run_agent_search
 from dotenv import load_dotenv
+from job_search import DATE_OPTIONS
 
-from langchain.agents import create_agent
-from langchain.tools import tool
-from langchain_core.messages import HumanMessage
-from langchain_nvidia_ai_endpoints import ChatNVIDIA
-
-# Load Environment Variables
-load_dotenv()
-
-# Read API Key from .env
-JSEARCH_API_KEY = os.getenv("JSEARCH_API_KEY")
-# JSEARCH_API_KEY = "JSEARCH_API_KEY"
+REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
+load_dotenv(REPOSITORY_ROOT / ".env")
 
 
-# -----------------------------
-# Custom Tool
-# -----------------------------
-@tool
-def search_jobs(query: str):
-    """
-    Search for job postings based on the user's query.
-    """
-
-    response = requests.get(
-        "https://api.openwebninja.com/jsearch/search-v2",
-        headers={"X-API-Key": JSEARCH_API_KEY},
-        params={
-            "query": query,
-            "country": "in",
-            "date_posted": "today"
-        }
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Search current India job listings.")
+    parser.add_argument("--role", required=True, help="Role, skills, or search keywords")
+    parser.add_argument("--location", default="India", help="Preferred location")
+    parser.add_argument(
+        "--date-posted",
+        choices=tuple(DATE_OPTIONS.values()),
+        default="week",
+        help="Posting date filter",
     )
-
-    response.raise_for_status()
-
-    return response.json()
-
-# For Testing the Function
-# print(search_jobs.invoke({"query": "Python Developer"}))
+    parser.add_argument("--remote-only", action="store_true", help="Return remote listings only")
+    parser.add_argument("--limit", type=int, default=10, help="Number of results (1 to 30)")
+    return parser
 
 
+def main() -> None:
+    args = build_parser().parse_args()
+    if not 1 <= args.limit <= 30:
+        raise SystemExit("--limit must be between 1 and 30")
 
-# Create LLM
-# -----------------------------
-llm = ChatNVIDIA(
-    model="meta/llama-3.1-8b-instruct"
-)
-
-
-# -----------------------------
-# Register Tools
-# -----------------------------
-tools = [search_jobs]
-
-
-# -----------------------------
-# Create AI Job Search Agent
-# -----------------------------
-agent = create_agent(
-    model=llm,
-    tools=tools
-)
-
-
-# -----------------------------
-# User Query
-# -----------------------------
-result = agent.invoke(
-    {
-        "messages": [
-            HumanMessage(content=""" Find Data Analyst jobs in India. For each job provide:
-
-- Job Title
-- Company Name
-- Location
-- Job Type
-- Posted Date
-- Apply Link
-"""
-            )
-        ]
-    }
-)
+    payload, mode = run_agent_search(
+        args.role,
+        args.location,
+        args.date_posted,
+        args.remote_only,
+        args.limit,
+    )
+    jobs = payload.get("data", [])
+    print(f"Search mode: {mode}")
+    print(f"Found {len(jobs)} listing(s).")
+    for index, job in enumerate(jobs, start=1):
+        print(
+            f"\n{index}. {job.get('title', 'Untitled role')} — {job.get('company', 'Unknown company')}"
+        )
+        print(f"   Location: {job.get('location', 'Not specified')}")
+        print(f"   Posted: {job.get('posted_time', 'Unknown')}")
+        if job.get("apply_link"):
+            print(f"   Apply: {job['apply_link']}")
 
 
-# -----------------------------
-# Print Final Response
-# -----------------------------
-print(result["messages"][-1].content)
+if __name__ == "__main__":
+    main()

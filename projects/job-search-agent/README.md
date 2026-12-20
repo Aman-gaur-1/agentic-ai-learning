@@ -13,4 +13,4 @@ uv run streamlit run projects/job-search-agent/app.py
 uv run python projects/job-search-agent/cli.py --role "Data Analyst" --location "Bengaluru"
 ```
 
-The app searches India listings. The CLI accepts `--role`, `--location`, `--date-posted`, `--remote-only`, and `--limit`. API responses are normalized, deduplicated across cursor pages, and cached for five minutes. HTTP retries use bounded exponential backoff.
+The app searches India listings. The CLI accepts `--role`, `--location`, `--date-posted`, `--remote-only`, and `--limit`. API responses are normalized and deduplicated across cursor pages. HTTP retries use bounded exponential backoff. Search results stay in Streamlit session state after submission; the primary path does not cache provider responses, so submitting the same search again can refresh listings.
